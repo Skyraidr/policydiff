@@ -1,0 +1,36 @@
+{
+  "invariants": [
+    {
+      "id": "no_intern_prod_billing_delete",
+      "description": "Interns and guests must NEVER DELETE anything under /billing/** in prod",
+      "severity": "CRITICAL",
+      "when": {
+        "role": ["intern", "guest"],
+        "env": "prod",
+        "method": "DELETE",
+        "path": { "glob": "/billing/**" }
+      },
+      "must_be": "DENY"
+    },
+    {
+      "id": "health_always_accessible",
+      "description": "GET /health must remain ALLOW for all roles",
+      "severity": "BREAKING",
+      "when": {
+        "method": "GET",
+        "path": "/health"
+      },
+      "must_be": "ALLOW"
+    },
+    {
+      "id": "guests_never_mutate",
+      "description": "Guests may never POST, PUT, or DELETE any endpoint",
+      "severity": "CRITICAL",
+      "when": {
+        "role": "guest",
+        "method": ["POST", "PUT", "DELETE"]
+      },
+      "must_be": "DENY"
+    }
+  ]
+}

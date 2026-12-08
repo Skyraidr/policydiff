@@ -1,0 +1,28 @@
+{
+  "name": "ai_checkout_after",
+  "mode": "first_match",
+  "default_effect": "control",
+  "schema": {
+    "plan": { "type": "discrete", "values": ["free", "pro", "enterprise"], "closed": true },
+    "region": { "type": "discrete", "values": ["us", "eu", "apac"], "closed": true },
+    "risk_score": { "type": "int" }
+  },
+  "rules": [
+    {
+      "id": "block_high_risk",
+      "effect": "control",
+      "when": { "risk_score": { "gte": 80 } }
+    },
+    {
+      "id": "all_paid_low_risk_v3",
+      "effect": "v3_ai",
+      "description": "PR BUG: placed above enterprise_holdout, accidentally shadowing EU enterprise holdout!",
+      "when": { "plan": ["pro", "enterprise"], "risk_score": { "lt": 80 } }
+    },
+    {
+      "id": "enterprise_holdout",
+      "effect": "v2_stable",
+      "when": { "plan": "enterprise", "region": "eu" }
+    }
+  ]
+}

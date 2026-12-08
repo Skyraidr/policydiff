@@ -1,0 +1,27 @@
+{
+  "name": "ai_checkout_before",
+  "mode": "first_match",
+  "default_effect": "control",
+  "schema": {
+    "plan": { "type": "discrete", "values": ["free", "pro", "enterprise"], "closed": true },
+    "region": { "type": "discrete", "values": ["us", "eu", "apac"], "closed": true },
+    "risk_score": { "type": "int" }
+  },
+  "rules": [
+    {
+      "id": "block_high_risk",
+      "effect": "control",
+      "when": { "risk_score": { "gte": 80 } }
+    },
+    {
+      "id": "enterprise_holdout",
+      "effect": "v2_stable",
+      "when": { "plan": "enterprise", "region": "eu" }
+    },
+    {
+      "id": "pro_us_beta",
+      "effect": "v3_ai",
+      "when": { "plan": "pro", "region": "us", "risk_score": { "lt": 50 } }
+    }
+  ]
+}

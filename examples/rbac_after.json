@@ -1,0 +1,49 @@
+{
+  "name": "prod_rbac_after",
+  "mode": "deny_overrides",
+  "default_effect": "DENY",
+  "schema": {
+    "role": { "type": "discrete", "values": ["admin", "support", "engineer", "intern", "guest"], "closed": false },
+    "method": { "type": "discrete", "values": ["GET", "POST", "PUT", "DELETE"], "closed": true },
+    "env": { "type": "discrete", "values": ["dev", "staging", "prod"], "closed": true },
+    "mfa": { "type": "bool" }
+  },
+  "rules": [
+    {
+      "id": "deny_guest_writes",
+      "effect": "DENY",
+      "description": "Guests can never perform mutating requests",
+      "when": { "role": "guest", "method": ["POST", "PUT", "DELETE"] }
+    },
+    {
+      "id": "allow_admin_non_billing",
+      "effect": "ALLOW",
+      "description": "Admins with MFA outside prod DELETE on /admin/* (accidentally tightened to exclude prod DELETE!)",
+      "when": { "role": "admin", "mfa": true, "method": ["GET", "POST", "PUT"] }
+    },
+    {
+      "id": "allow_support_and_intern_billing",
+      "effect": "ALLOW",
+      "description": "PR BUG: accidentally granted interns broad access to /billing/** including DELETE in prod!",
+      "when": { "role": ["support", "intern"], "path": { "glob": "/billing/**" } }
+    },
+    {
+      "id": "allow_eng_nonprod",
+      "effect": "ALLOW",
+      "description": "Engineers and interns can work freely in dev/staging",
+      "when": { "role": ["engineer", "intern"], "env": ["dev", "staging"] }
+    },
+    {
+      "id": "allow_support_billing_invoices_shadowed",
+      "effect": "ALLOW",
+      "description": "DEAD RULE: completely shadowed by allow_support_and_intern_billing",
+      "when": { "role": "support", "method": "GET", "path": "/billing/invoices" }
+    },
+    {
+      "id": "allow_public_health",
+      "effect": "ALLOW",
+      "description": "Anyone can GET /health",
+      "when": { "method": "GET", "path": "/health" }
+    }
+  ]
+}
