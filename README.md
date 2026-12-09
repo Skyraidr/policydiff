@@ -6,11 +6,12 @@ When someone edits an RBAC/IAM access policy, API gateway rule list, or feature-
 
 **PolicyDiff** is a zero-dependency **Python 3.12** symbolic analyzer that compares two policy versions across the **entire infinite request space** in milliseconds:
 
-- **Exact Semantic Blast Radius (`diff`)**: Partitions booleans, numeric ranges (`<`, `<=`, `>`, `>=`), discrete enums, and wildcard path globs (`*`, `**`) into exact equivalence cells, then splits regions lazily via bitmasks to surface every concrete behavioral change:
+- **Exact Semantic Blast Radius (`diff`)**: Partitions booleans, numeric ranges (`<`, `<=`, `>`, `>=`), discrete enums, optional/missing attributes (`--allow-missing` or `"optional": true`), and wildcard path/action globs (`*`, `**`, `?`) via **exact two-tier finite-automaton (NFA/DFA product) intersection**, then merges adjacent identical-transition regions to surface every behavioral change:
   - **CRITICAL** (`DENY → ALLOW` privilege escalations)
   - **BREAKING** (`ALLOW → DENY` lockouts)
   - **CHANGED** (feature-flag / routing variant shifts)
   - Every finding includes a **self-verified concrete witness request** plus the before/after deciding rules.
+- **Native Real-World Policy Adapters (`--input-format auto`)**: Directly diff real **AWS IAM Policy JSON**, **Kubernetes RBAC `Role` / `ClusterRole` YAML/JSON**, **LaunchDarkly Feature Flag JSON**, or PolicyDiff IR — zero external dependencies.
 - **Dead & Shadowed Rule Proof (`audit`)**: Mathematically proves which rules can *never* fire — either self-contradictory (`unsatisfiable`) or 100% covered by higher-priority rules (`shadowed`), listing the exact shadowing culprit rules.
 - **Declarative Security Invariants (`--invariants`)**: Declare plain-English guardrails (e.g., *"Interns and guests may never DELETE `/billing/**` in prod"*). PolicyDiff either **mathematically proves** the invariant holds for all inputs, or hands you the **exact counterexample request** and offending rule ID.
 - **CI-Ready PR Review & Interactive Explorer**: Exports clean **GitHub PR Markdown tables**, structured **JSON**, CI exit codes (`--fail-on critical|breaking|any`), and a self-contained **HTML5 Blast-Radius Explorer**.
@@ -22,25 +23,25 @@ When someone edits an RBAC/IAM access policy, API gateway rule list, or feature-
 Requires Python 3.11+ (zero external dependencies).
 
 ```bash
-# Run the full unit, CLI, and 5,000-request differential soundness test suite
+# Run the full unit, DFA automata, native adapter, CLI & 5,000-request fuzz test suite
 python3 -m unittest discover -s tests -v
 
 # Run both built-in PR demos (Production RBAC + Feature-Flag Rollout)
-python3 -m policydiff.cli demo
+python3 -m policydiff demo
 
-# Diff two policies with security invariants and output a GitHub PR Markdown review
-python3 -m policydiff.cli diff examples/rbac_before.json examples/rbac_after.json \
+# Diff two policies (IR JSON, AWS IAM JSON, K8s RBAC YAML, or LaunchDarkly JSON — auto-detected!)
+python3 -m policydiff diff examples/rbac_before.json examples/rbac_after.json \
   --invariants examples/rbac_invariants.json --format markdown --fail-on critical
 
 # Export an offline interactive HTML5 Blast-Radius Explorer
-python3 -m policydiff.cli diff examples/rbac_before.json examples/rbac_after.json \
+python3 -m policydiff diff examples/rbac_before.json examples/rbac_after.json \
   --invariants examples/rbac_invariants.json --format html --out blast_radius.html
 
-# Audit a single policy for dead/shadowed rules and invariant violations
-python3 -m policydiff.cli audit examples/flags_after.json --fail-on-shadowed
+# Audit a single policy (including optional/missing attribute counterexamples)
+python3 -m policydiff audit examples/flags_after.json --fail-on-shadowed
 
 # Trace a single concrete request through a policy
-python3 -m policydiff.cli eval examples/rbac_after.json \
+python3 -m policydiff eval examples/rbac_after.json \
   --req '{"role":"intern","env":"prod","method":"DELETE","path":"/billing/invoices","mfa":false}'
 ```
 

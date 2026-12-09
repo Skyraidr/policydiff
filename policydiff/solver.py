@@ -192,17 +192,70 @@ def _classify_severity(before_effect: str, after_effect: str) -> str:
     return "CHANGED"
 
 
-def diff_policies(before: Policy, after: Policy) -> DiffReport:
+def _merge_adjacent_regions(
+    raw_entries: list[tuple[tuple[int, ...], str, str, str | None, str | None]],
+) -> list[tuple[tuple[int, ...], str, str, str | None, str | None]]:
+    """Merges symbolic leaf regions sharing the exact same (before_effect, after_effect,
+    before_rule, after_rule) whenever they differ on at most one attribute coordinate.
+
+    Because the union of two axis-aligned bitmask boxes differing on 1 coordinate is an
+    exact axis-aligned box, merging is 100% semantically lossless while producing cleaner diffs.
+    """
+    by_key: dict[tuple[str, str, str | None, str | None], list[tuple[int, ...]]] = {}
+    for region, b_eff, a_eff, b_rule, a_rule in raw_entries:
+        by_key.setdefault((b_eff, a_eff, b_rule, a_rule), []).append(region)
+
+    merged_out: list[tuple[tuple[int, ...], str, str, str | None, str | None]] = []
+    for key, regs in by_key.items():
+        changed = True
+        cur = list(regs)
+        while changed and len(cur) > 1:
+            changed = False
+            i = 0
+            while i < len(cur):
+                r1 = cur[i]
+                merged_pair = False
+                for j in range(i + 1, len(cur)):
+                    r2 = cur[j]
+                    diff_idx = -1
+                    can_merge = True
+                    for k in range(len(r1)):
+                        if r1[k] != r2[k]:
+                            if diff_idx != -1:
+                                can_merge = False
+                                break
+                            diff_idx = k
+                    if can_merge:
+                        if diff_idx == -1:
+                            # Identical duplicate region
+                            cur.pop(j)
+                        else:
+                            combined = list(r1)
+                            combined[diff_idx] = r1[diff_idx] | r2[diff_idx]
+                            cur[i] = tuple(combined)
+                            cur.pop(j)
+                        changed = True
+                        merged_pair = True
+                        break
+                if not merged_pair:
+                    i += 1
+        b_eff, a_eff, b_rule, a_rule = key
+        for r in cur:
+            merged_out.append((r, b_eff, a_eff, b_rule, a_rule))
+    return merged_out
+
+
+def diff_policies(before: Policy, after: Policy, allow_missing: bool = False) -> DiffReport:
     """Symbolically computes the exact semantic blast radius between `before` and `after`.
 
     Explores the complete infinite request space via recursive bitmask region splitting,
-    returning every region where decisions differ along with concrete self-verified witnesses.
+    merges adjacent identical-transition regions, and returns self-verified witnesses.
     """
-    universe = build_domain_universe([before, after])
+    universe = build_domain_universe([before, after], allow_missing=allow_missing)
     b_rules = _compile_policy(before, universe)
     a_rules = _compile_policy(after, universe)
 
-    slices: list[BlastSlice] = []
+    raw_diffs: list[tuple[tuple[int, ...], str, str, str | None, str | None]] = []
     regions_explored = 0
 
     stack: list[tuple[int, ...]] = [universe.full_region]
@@ -225,26 +278,31 @@ def diff_policies(before: Policy, after: Policy) -> DiffReport:
             continue
 
         if b_eff != a_eff:
-            witness = universe.materialize_witness(region)
-            # Self-verify witness concretely against the real evaluator!
-            b_trace = evaluate_policy(before, witness)
-            a_trace = evaluate_policy(after, witness)
-            assert b_trace.effect == b_eff and a_trace.effect == a_eff, (
-                f"Witness verification mismatch on {witness}: "
-                f"symbolic=({b_eff}->{a_eff}), concrete=({b_trace.effect}->{a_trace.effect})"
-            )
+            raw_diffs.append((region, b_eff, a_eff, b_rule, a_rule))
 
-            slices.append(
-                BlastSlice(
-                    severity=_classify_severity(b_eff, a_eff),
-                    before_effect=b_eff,
-                    after_effect=a_eff,
-                    before_rule=b_rule,
-                    after_rule=a_rule,
-                    constraints=tuple(universe.format_region(region)),
-                    witness=witness,
-                )
+    merged = _merge_adjacent_regions(raw_diffs)
+    slices: list[BlastSlice] = []
+    for region, b_eff, a_eff, b_rule, a_rule in merged:
+        witness = universe.materialize_witness(region)
+        # Self-verify witness concretely against the real evaluator!
+        b_trace = evaluate_policy(before, witness)
+        a_trace = evaluate_policy(after, witness)
+        assert b_trace.effect == b_eff and a_trace.effect == a_eff, (
+            f"Witness verification mismatch on {witness}: "
+            f"symbolic=({b_eff}->{a_eff}), concrete=({b_trace.effect}->{a_trace.effect})"
+        )
+
+        slices.append(
+            BlastSlice(
+                severity=_classify_severity(b_eff, a_eff),
+                before_effect=b_eff,
+                after_effect=a_eff,
+                before_rule=b_rule,
+                after_rule=a_rule,
+                constraints=tuple(universe.format_region(region)),
+                witness=witness,
             )
+        )
 
     # Sort slices: CRITICAL first, then BREAKING, then CHANGED
     sev_order = {"CRITICAL": 0, "BREAKING": 1, "CHANGED": 2}
@@ -266,10 +324,10 @@ def diff_policies(before: Policy, after: Policy) -> DiffReport:
     )
 
 
-def find_shadowed_rules(policy: Policy) -> ShadowReport:
+def find_shadowed_rules(policy: Policy, allow_missing: bool = False) -> ShadowReport:
     """Proves which rules in `policy` are reachable vs. dead/shadowed, identifying the exact
     shadowing higher-priority rules for every dead rule."""
-    universe = build_domain_universe([policy])
+    universe = build_domain_universe([policy], allow_missing=allow_missing)
     compiled = _compile_policy(policy, universe)
 
     reachable: list[str] = []
@@ -341,13 +399,17 @@ def find_shadowed_rules(policy: Policy) -> ShadowReport:
     )
 
 
-def verify_invariants(policy: Policy, invariants: tuple[Invariant, ...]) -> InvariantReport:
+def verify_invariants(
+    policy: Policy,
+    invariants: tuple[Invariant, ...],
+    allow_missing: bool = False,
+) -> InvariantReport:
     """Mathematically verifies every invariant across the entire symbolic input space.
 
     Returns either `passed=True` (proven for all possible requests) or the exact minimal
     concrete counterexample request and offending rule ID.
     """
-    universe = build_domain_universe([policy], invariants=invariants)
+    universe = build_domain_universe([policy], invariants=invariants, allow_missing=allow_missing)
     compiled = _compile_policy(policy, universe)
     results: list[InvariantCheckResult] = []
 

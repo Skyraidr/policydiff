@@ -11,7 +11,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from policydiff.glob_dfa import synthesize_glob_witnesses
 from policydiff.model import Condition, Invariant, Policy, glob_match
+
+# Unique sentinel representing a request dictionary where an optional attribute key is omitted.
+MISSING = object()
 
 
 @dataclass(frozen=True)
@@ -21,6 +25,7 @@ class AtomicCell:
     witness: Any
     label: str
     is_other: bool = False
+    is_missing: bool = False
 
 
 @dataclass(frozen=True)
@@ -41,21 +46,27 @@ class AttributeDomain:
         assert cond.attr == self.attr
         mask = 0
         for idx, cell in enumerate(self.cells):
-            if cond.matches({self.attr: cell.witness}):
+            req = {} if cell.is_missing else {self.attr: cell.witness}
+            if cond.matches(req):
                 mask |= 1 << idx
         return mask
 
     def first_witness(self, mask: int) -> Any:
-        """Returns a concrete representative value from the non-empty cell bitmask."""
-        # Prefer named/concrete cells over `<other>` sentinels when available for cleaner witnesses.
-        fallback: Any = None
+        """Returns a concrete representative value (or MISSING sentinel) from the non-empty cell bitmask."""
+        # Prefer named/concrete cells over `<other>` and `<missing>` sentinels when available.
+        other_fallback: Any = None
+        missing_fallback: Any = None
         for idx, cell in enumerate(self.cells):
             if mask & (1 << idx):
-                if not cell.is_other:
+                if not cell.is_other and not cell.is_missing:
                     return cell.witness
-                if fallback is None:
-                    fallback = cell.witness
-        return fallback
+                if cell.is_other and other_fallback is None:
+                    other_fallback = cell.witness
+                if cell.is_missing and missing_fallback is None:
+                    missing_fallback = cell.witness
+        if other_fallback is not None:
+            return other_fallback
+        return missing_fallback
 
     def format_mask(self, mask: int) -> str | None:
         """Formats a subset of cells into a concise human-readable constraint, or None if unconstrained."""
@@ -65,11 +76,27 @@ class AttributeDomain:
         selected = [self.cells[i] for i in range(len(self.cells)) if mask & (1 << i)]
         excluded = [self.cells[i] for i in range(len(self.cells)) if not (mask & (1 << i))]
 
-        if self.kind == "bool":
+        if len(selected) == 1 and selected[0].is_missing:
+            return f"{self.attr} = <missing>"
+
+        if self.kind == "bool" and not any(c.is_missing for c in self.cells):
             return f"{self.attr} = {selected[0].witness}"
 
         if self.kind == "numeric":
-            return _format_numeric_cells(self.attr, self.cells, mask)
+            # Separate optional `<missing>` cell if present
+            num_cells = tuple(c for c in self.cells if not c.is_missing)
+            has_missing_selected = any(c.is_missing for c in selected)
+            num_mask = 0
+            for i, c in enumerate(self.cells):
+                if not c.is_missing and (mask & (1 << i)):
+                    num_mask |= 1 << i
+            if num_mask == 0:
+                return f"{self.attr} = <missing>"
+            num_full = (1 << len(num_cells)) - 1
+            if num_mask == num_full:
+                return f"{self.attr} is present" if not has_missing_selected else None
+            base = _format_numeric_cells(self.attr, num_cells, num_mask)
+            return f"({base} or {self.attr} = <missing>)" if has_missing_selected else base
 
         # If `<other>` is selected and only a few concrete values are excluded, express as `!=` / `not in`.
         has_other = any(c.is_other for c in selected)
@@ -104,11 +131,13 @@ class DomainUniverse:
         return idx, self.domains[idx].mask_for_condition(cond)
 
     def materialize_witness(self, region: tuple[int, ...]) -> dict[str, Any]:
-        """Builds a concrete request dictionary belonging to `region`."""
-        return {
-            dom.attr: dom.first_witness(region[i])
-            for i, dom in enumerate(self.domains)
-        }
+        """Builds a concrete request dictionary belonging to `region` (omitting keys whose cell is MISSING)."""
+        req: dict[str, Any] = {}
+        for i, dom in enumerate(self.domains):
+            val = dom.first_witness(region[i])
+            if val is not MISSING:
+                req[dom.attr] = val
+        return req
 
     def format_region(self, region: tuple[int, ...]) -> list[str]:
         """Returns human-readable constraints describing `region` (omitting unconstrained attributes)."""
@@ -123,6 +152,7 @@ class DomainUniverse:
 def build_domain_universe(
     policies: list[Policy],
     invariants: tuple[Invariant, ...] = (),
+    allow_missing: bool = False,
 ) -> DomainUniverse:
     """Analyzes all rules, schemas, and invariants to build exact atomic domains per attribute."""
     conds_by_attr: dict[str, list[Condition]] = {}
@@ -144,7 +174,16 @@ def build_domain_universe(
     for attr in sorted(conds_by_attr.keys()):
         conds = conds_by_attr[attr]
         spec = schema_by_attr.get(attr, {})
-        domains.append(_build_attr_domain(attr, conds, spec))
+        attr_optional = allow_missing or bool(spec.get("optional")) or (spec.get("required") is False)
+        dom = _build_attr_domain(attr, conds, spec)
+        if attr_optional:
+            dom = AttributeDomain(
+                attr=dom.attr,
+                kind=dom.kind,
+                cells=dom.cells + (AtomicCell(witness=MISSING, label="<missing>", is_missing=True),),
+                closed_enum=dom.closed_enum,
+            )
+        domains.append(dom)
 
     index_by_attr = {d.attr: i for i, d in enumerate(domains)}
     return DomainUniverse(domains=tuple(domains), index_by_attr=index_by_attr)
@@ -312,8 +351,8 @@ def _build_discrete_domain(attr: str, raw_vals: list[Any], spec: dict[str, Any])
 
 
 def _build_glob_domain(attr: str, conds: list[Condition], spec: dict[str, Any]) -> AttributeDomain:
-    """Synthesizes concrete boundary path probes covering every combination of glob/eq path patterns,
-    then collapses probes that share the exact same truth vector across all path conditions."""
+    """Uses exact two-tier product-automaton (NFA/DFA) synthesis to guarantee concrete witnesses
+    for EVERY reachable non-empty boolean combination of glob and equality conditions."""
     patterns: list[str] = []
     literals: list[str] = []
 
@@ -328,48 +367,16 @@ def _build_glob_domain(attr: str, conds: list[Condition], spec: dict[str, Any]) 
         elif c.op in ("in", "not_in"):
             literals.extend(str(v) for v in c.value)
 
-    candidates: list[str] = []
-    seen_cand: set[str] = set()
-
-    def add_cand(p: str) -> None:
-        if p not in seen_cand:
-            seen_cand.add(p)
-            candidates.append(p)
-
-    # 1. All literal paths explicitly named in rules
-    for lit in literals:
-        add_cand(lit)
-
-    # 2. Boundary instantiations for every glob pattern (`*` -> `item`, `**` -> empty, `item`, `a/b`)
-    prefixes: set[str] = set()
-    for pat in patterns:
-        add_cand(pat.replace("**", "item").replace("*", "item"))
-        if "**" in pat:
-            add_cand(pat.replace("/**", "").replace("**", "") or "/")
-            add_cand(pat.replace("**", "a/b").replace("*", "item"))
-            add_cand(pat.replace("**", "sub/item").replace("*", "item"))
-        segs = pat.split("/")
-        for i in range(1, len(segs)):
-            prefix = "/".join(segs[:i])
-            if "*" not in prefix and prefix:
-                prefixes.add(prefix)
-
-    # 3. Cross-probe prefixes with nested segments to expose overlapping globs like `/api/*` vs `/api/**`
-    for pre in sorted(prefixes):
-        add_cand(pre)
-        add_cand(f"{pre}/item")
-        add_cand(f"{pre}/sub/item")
-
-    # 4. Unmatched fallback path
-    fallback_path = "/__other__"
-    add_cand(fallback_path)
+    candidates = synthesize_glob_witnesses(patterns, literals=literals)
 
     # Deduplicate candidates by their exact truth vector across all conditions on this attribute!
     by_signature: dict[tuple[bool, ...], AtomicCell] = {}
     for cand in candidates:
         sig = tuple(c.matches({attr: cand}) for c in conds)
         if sig not in by_signature:
-            is_other = cand == fallback_path and not any(glob_match(cand, p) for p in patterns if p not in ("*", "**", "/**"))
+            is_other = not any(
+                glob_match(cand, p) for p in patterns if p not in ("*", "**", "/**")
+            ) and cand not in literals
             label = "<other path>" if is_other else repr(cand)
             by_signature[sig] = AtomicCell(witness=cand, label=label, is_other=is_other)
 
